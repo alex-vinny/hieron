@@ -65,19 +65,39 @@ class ChunkPatch(unittest.TestCase):
     def test_empty_patch_is_no_chunks(self):
         self.assertEqual(g.chunk_patch("", max_lines=300), [])
 
-    def test_large_patch_splits_and_each_chunk_anchors_on_hunk_header(self):
-        # chunk_patch splits at hunk boundaries, so exercise splitting with several
-        # hunks that each push the buffer past max_lines.
-        header = "--- a/x.cs\n+++ b/x.cs\n"
-        hunk = lambda start: (f"@@ -{start},60 +{start},60 @@\n"
-                              + "".join(f"+l{start}_{i}\n" for i in range(60)))
-        body = hunk(1) + hunk(100) + hunk(200) + hunk(300)
-        chunks = g.chunk_patch(header + body, max_lines=50)
-        self.assertGreater(len(chunks), 1)
-        # every chunk after the first must start with a hunk header so line
-        # reconstruction keeps working across chunk boundaries
-        for c in chunks[1:]:
-            self.assertTrue(c.lstrip().startswith("@@"), f"chunk did not start with @@: {c[:40]!r}")
+    HEADER = "--- a/x.cs\n+++ b/x.cs\n"
+
+    @staticmethod
+    def _hunk(start, n):
+        return f"@@ -{start},{n} +{start},{n} @@\n" + "".join(f"+l{start}_{i}\n" for i in range(n))
+
+    def test_every_chunk_is_the_file_header_then_whole_hunks(self):
+        # Each chunk is a valid patch: header, then its own @@ line — never the
+        # file's last hunk header pasted in front of the --- line.
+        body = self._hunk(1, 60) + self._hunk(100, 60) + self._hunk(200, 60) + self._hunk(300, 60)
+        chunks = g.chunk_patch(self.HEADER + body, max_lines=50)
+        self.assertEqual(len(chunks), 4)
+        for c in chunks:
+            self.assertTrue(c.startswith(self.HEADER), f"chunk lacks the file header: {c[:40]!r}")
+            self.assertTrue(c[len(self.HEADER):].startswith("@@"), f"no hunk header after it: {c[:60]!r}")
+        # The hunks, in order, are exactly the body: nothing lost, nothing repeated.
+        self.assertEqual("".join(c[len(self.HEADER):] for c in chunks), body)
+
+    def test_small_hunks_are_packed_up_to_max_lines(self):
+        body = "".join(self._hunk(i * 10, 9) for i in range(1, 7))  # six hunks of 10 lines
+        chunks = g.chunk_patch(self.HEADER + body, max_lines=30)
+        self.assertEqual(len(chunks), 2)
+        for c in chunks:
+            self.assertLessEqual(len(c.splitlines()) - 2, 30)
+            self.assertEqual(c.count("\n@@"), 3)
+
+    def test_line_numbers_rebuilt_from_a_later_chunk_match_the_full_patch(self):
+        patch = self.HEADER + self._hunk(1, 40) + self._hunk(500, 40)
+        chunks = g.chunk_patch(patch, max_lines=50)
+        self.assertEqual(len(chunks), 2)
+        full = list(g.iter_added(patch))
+        self.assertEqual(list(g.iter_added(chunks[0])) + list(g.iter_added(chunks[1])), full)
+        self.assertEqual(next(iter(g.iter_added(chunks[1])))[0], 500)
 
 
 class ClassifyAddedLines(unittest.TestCase):
@@ -673,6 +693,113 @@ class DiffViaGit(unittest.TestCase):
     def test_missing_commit_is_an_error(self):
         with self.assertRaises(RuntimeError):
             g.diff_via_git(self.repo, "0" * 40, self.head, {})
+
+
+class TagCommitPaging(unittest.TestCase):
+    """`tags` lists every commit between the tags, past the first page."""
+
+    def setUp(self):
+        self._real = g._api_request
+        self.total = 2500
+        self.calls = []
+
+        def fake(url, pat, accept="application/json", method="GET", body=None, **kw):
+            if "/diffs/commits" in url:
+                return {"aheadCount": self.total, "changes": [], "allChangesIncluded": True}
+            self.calls.append(body)
+            skip, top = body["$skip"], min(body["$top"], 700)  # the server caps pages below $top
+            ids = range(skip, min(skip + top, self.total))
+            return {"value": [{"commitId": f"{i:040d}", "comment": f"c{i}"} for i in ids]}
+
+        g._api_request = fake
+
+    def tearDown(self):
+        g._api_request = self._real
+
+    def test_every_commit_is_listed_even_with_capped_pages(self):
+        out = g.compare_tags({"baseUrl": "https://x", "pat": "p"}, "o", "p", "r", "v1", "v2")
+        self.assertEqual(len(out["commits"]), 2500)
+        self.assertEqual(out["commits"][-1]["comment"], "c2499")
+        self.assertEqual([c["$skip"] for c in self.calls], [0, 700, 1400, 2100, 2500])
+
+    def test_paginate_list_refuses_endless_paging(self):
+        with self.assertRaises(RuntimeError):
+            g.paginate_list(lambda top, skip: {"value": [1]}, page_size=1, max_pages=3)
+
+
+class ChecksReadEachPrAtItsOwnHead(unittest.TestCase):
+    """With several PRs, each PR's added lines are checked against files at that PR's head."""
+
+    def setUp(self):
+        self._fetch, self._file = g._fetch_results, g.api_get_file_content
+        self.reads = []
+
+        def pr(pr_id, commit, added):
+            patch = "--- a/x\n+++ b/x\n@@ -0,0 +1,1 @@\n+" + added + "\n"
+            return {"pr": {"id": pr_id, "org": "o", "project": "p", "repo": "r",
+                           "sourceCommit": commit, "sourceRef": f"b{pr_id}"},
+                    "files": [{"path": "/x", "patch": patch}]}
+
+        self.results = [pr(1, "aaaa", 'Engine.Get("OnlyInA")  tw-w-[1px]'),
+                        pr(2, "bbbb", 'Engine.Get("OnlyInB")  tw-w-[2px]')]
+        self.files = {}
+        g._fetch_results = lambda args, cfg, db: self.results
+
+        def fake(cfg, org, project, repo, file_path, branch=None, commit_id=None):
+            self.reads.append((commit_id, file_path))
+            if (commit_id, file_path) not in self.files:
+                raise RuntimeError("HTTP 404 Not Found")
+            return self.files[(commit_id, file_path)]
+
+        g.api_get_file_content = fake
+
+    def tearDown(self):
+        g._fetch_results, g.api_get_file_content = self._fetch, self._file
+
+    def _args(self, **kw):
+        import argparse
+        base = dict(urls=["u1", "u2"], root=None, resx="R.{locale}.resx", locales="en",
+                    getter="Engine.Get", css="app.css", css_local=None, prefix="tw-")
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def _run(self, fn, args):
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = fn(args, {}, None)
+        return code, out.getvalue()
+
+    def test_resx_keys_found_at_their_own_heads_pass(self):
+        self.files = {("aaaa", "R.en.resx"): '<data name="OnlyInA" />',
+                      ("bbbb", "R.en.resx"): '<data name="OnlyInB" />'}
+        code, out = self._run(g.cmd_check_resx, self._args())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(self.reads), [("aaaa", "R.en.resx"), ("bbbb", "R.en.resx")])
+        self.assertIn("== PR #1", out)
+        self.assertIn("== PR #2", out)
+
+    def test_resx_key_missing_at_its_own_head_is_a_finding(self):
+        self.files = {("aaaa", "R.en.resx"): '<data name="OnlyInA" /><data name="OnlyInB" />',
+                      ("bbbb", "R.en.resx"): '<data name="Other" />'}
+        code, out = self._run(g.cmd_check_resx, self._args())
+        self.assertEqual(code, 1, out)
+        self.assertIn("MISSING 1: OnlyInB", out)
+
+    def test_tailwind_reads_the_css_at_each_head(self):
+        self.files = {("aaaa", "app.css"): r".tw-w-\[1px\]{}", ("bbbb", "app.css"): r".tw-w-\[2px\]{}"}
+        code, out = self._run(g.cmd_check_tailwind, self._args())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(self.reads), [("aaaa", "app.css"), ("bbbb", "app.css")])
+
+    def test_missing_comparison_file_exits_2_in_both_checks(self):
+        self.files = {}
+        self.assertEqual(self._run(g.cmd_check_resx, self._args())[0], 2)
+        self.assertEqual(self._run(g.cmd_check_tailwind, self._args())[0], 2)
+
+    def test_resx_unreadable_under_root_exits_2(self):
+        code, out = self._run(g.cmd_check_resx, self._args(root="does-not-exist-dir"))
+        self.assertEqual(code, 2, out)
 
 
 if __name__ == "__main__":
