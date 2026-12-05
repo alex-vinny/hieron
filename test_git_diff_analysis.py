@@ -882,6 +882,15 @@ class ExitCodes(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("HTTP 401", err)
 
+    def test_broken_config_file_is_reported_not_skipped_in_silence(self):
+        import contextlib, io
+        g.CONFIG_FILE.write_text("{ not json", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cfg = g.load_config()
+        self.assertEqual(cfg["pat"], "")
+        self.assertIn("WARNING: ignoring", err.getvalue())
+
     def test_unexpected_exception_exits_2_not_1(self):
         def boom(*a, **kw):
             raise ValueError("not JSON")
