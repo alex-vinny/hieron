@@ -162,23 +162,6 @@ def parse_commit_url(raw_url: str) -> Optional[dict]:
         return None
 
 
-# Resolve a repo argument that may be either a full Azure DevOps repo URL or a
-# bare repo name. When a bare name is given, the project is taken from the
-# AZURE_PROJECT env var, or the configured default project.
-def parse_repo_arg(raw_url: str, cfg: dict) -> Optional[dict]:
-    try:
-        parsed = urllib.parse.urlparse(raw_url)
-        parts = [p for p in parsed.path.split("/") if p]
-        git_idx = parts.index("_git")
-        return {
-            "org": parts[0],
-            "project": urllib.parse.unquote(parts[git_idx - 1]),
-            "repo": urllib.parse.unquote(parts[git_idx + 1]),
-        }
-    except Exception:
-        return None
-
-
 # ── Azure DevOps API ──────────────────────────────────────────────────────────
 
 class HttpError(RuntimeError):
@@ -288,6 +271,23 @@ def paginate_changes(fetch_page, page_size=500, max_pages=200):
     raise RuntimeError(f"diffs/commits: more than {max_pages} pages; refusing to continue")
 
 
+def paginate_list(fetch_page, page_size=1000, max_pages=200):
+    """
+    Every item of a `value` list endpoint paged with $top/$skip (commitsBatch).
+
+    It stops only on an empty page: the server may cap a page below the size asked
+    for, so a short page does not prove it was the last one.
+    """
+    items, skip = [], 0
+    for _ in range(max_pages):
+        batch = (fetch_page(page_size, skip) or {}).get("value") or []
+        if not batch:
+            return items
+        items.extend(batch)
+        skip += len(batch)
+    raise RuntimeError(f"more than {max_pages} pages of {page_size}; refusing to continue")
+
+
 def api_get_changes(cfg, org, project, repo, base, base_type, target, target_type):
     q = urllib.parse.quote
     root = _repo_base(cfg, org, project, repo)
@@ -391,16 +391,18 @@ def compare_tags(cfg, org, project, repo, old_tag, new_tag):
     # 1. diff between tags → changed files + base/target commit ids (paginated)
     diff, all_changes = api_get_changes(cfg, org, project, repo, old_tag, "tag", new_tag, "tag")
 
-    # 2. commits between tags (commitsBatch with item/compare version)
-    commits = _api_request(
-        f"{base}/commitsBatch?api-version={API_VERSION}",
-        cfg["pat"], method="POST",
-        body={
-            "itemVersion": {"version": old_tag, "versionType": "tag"},
-            "compareVersion": {"version": new_tag, "versionType": "tag"},
-            "$top": 1000,
-        },
-    )
+    # 2. commits between tags (commitsBatch with item/compare version), every page
+    def fetch_commits(top, skip):
+        return _api_request(
+            f"{base}/commitsBatch?$top={top}&$skip={skip}&api-version={API_VERSION}",
+            cfg["pat"], method="POST",
+            body={
+                "itemVersion": {"version": old_tag, "versionType": "tag"},
+                "compareVersion": {"version": new_tag, "versionType": "tag"},
+                "$top": top, "$skip": skip,
+            },
+        )
+    commits = paginate_list(fetch_commits)
 
     return {
         "project": project, "repo": repo, "oldTag": old_tag, "newTag": new_tag,
@@ -416,7 +418,7 @@ def compare_tags(cfg, org, project, repo, old_tag, new_tag):
                 "date": (c.get("author") or {}).get("date"),
                 "comment": (c.get("comment") or "").split("\n")[0],
             }
-            for c in (commits.get("value") or [])
+            for c in commits
         ],
         "changes": [
             {"change": c.get("changeType"), "path": (c.get("item") or {}).get("path")}
@@ -737,45 +739,45 @@ def patch_is_whitespace_only(patch: str) -> bool:
 
 
 def chunk_patch(patch: str, max_lines: int = 300) -> list:
+    """
+    The patch split into chunks of whole hunks, each a valid patch on its own: the
+    file header (`---`/`+++`) followed by one or more complete hunks, every chunk
+    starting at its own `@@` line. Hunks are packed while the chunk stays within
+    max_lines (header not counted); a hunk longer than max_lines gets a chunk of its
+    own and is never cut, so line numbers rebuilt from any chunk stay correct.
+    """
     if not patch:
         return []
     lines = patch.splitlines(keepends=True)
     if len(lines) <= max_lines:
         return [patch]
 
-    chunks = []
-    header = []
-    current = []
+    header, preamble, hunks = [], [], []
     in_header = True
-    last_hunk_header = None
-
     for line in lines:
-        if in_header and (line.startswith("---") or line.startswith("+++") or line.startswith("diff ")):
+        if in_header and line.startswith(("---", "+++", "diff ")):
             header.append(line)
             continue
         in_header = False
-
         if line.startswith("@@"):
-            last_hunk_header = line
-            if len(current) >= max_lines:
-                chunks.append("".join(header + current))
-                current = []
-        current.append(line)
+            hunks.append([line])
+        elif hunks:
+            hunks[-1].append(line)
+        else:
+            preamble.append(line)  # body lines before any hunk header: kept as-is
 
+    if not hunks:
+        return [patch]
+
+    chunks, current = [], list(preamble)
+    for hunk in hunks:
+        if current and len(current) + len(hunk) > max_lines:
+            chunks.append("".join(header + current))
+            current = []
+        current.extend(hunk)
     if current:
         chunks.append("".join(header + current))
-
-    # Ensure every chunk after the first starts with a hunk header so that
-    # line-number reconstruction (--output lines) and consumers can anchor
-    # comments correctly.
-    if len(chunks) > 1:
-        for i in range(1, len(chunks)):
-            chunk_lines = chunks[i].splitlines(keepends=True)
-            if chunk_lines and not chunk_lines[0].startswith("@@"):
-                if last_hunk_header:
-                    chunk_lines.insert(0, last_hunk_header)
-                    chunks[i] = "".join(chunk_lines)
-    return chunks if chunks else [patch]
+    return chunks
 
 
 # ── Binary files ──────────────────────────────────────────────────────────────
@@ -1829,56 +1831,82 @@ def tailwind_compiled(css: str, cls: str) -> bool:
     return (escaped in css) or (cls in css)
 
 
-def cmd_check_tailwind(args, cfg, db):
-    results = _fetch_results(args, cfg, db)
-    lines = added_lines(results)
-    classes = extract_tailwind_classes(lines, args.prefix)
-    if not classes:
-        print(f"No arbitrary-value {args.prefix}* classes in the added lines.")
-        return 0
+def _pr_label(result):
+    """`PR #12 (repo) @ abc1234567`: which PR, and which commit its files are read at."""
+    pr = (result or {}).get("pr") or {}
+    head = (pr.get("sourceCommit") or "")[:10]
+    return f"PR #{pr.get('id')} ({pr.get('repo')}) @ {head or pr.get('sourceRef')}"
 
-    # Default: read the CSS at the PR's head commit, so the answer is about the same
-    # tree the added lines came from. --css-local is the escape hatch for a build
-    # artifact that is produced in CI and never committed.
-    if args.css_local:
-        try:
-            css = open(args.css_local, encoding="utf-8", errors="replace").read()
-        except OSError as e:
-            print(f"ERROR: cannot read --css-local {args.css_local}: {e}", file=sys.stderr)
-            return 2
-        source = f"{args.css_local} (local file — NOT the PR's tree)"
-    else:
-        try:
-            css = fetch_at_pr_head(cfg, results[0], args.css)
-        except RuntimeError as e:
-            print(f"ERROR: cannot read {args.css} at the PR's head commit: {e}", file=sys.stderr)
-            return 2
-        if css is None:
-            print(f"ERROR: {args.css} does not exist at the PR's head commit.", file=sys.stderr)
-            print("       Check the repo path, or pass --css-local if the CSS is built in CI "
-                  "and not committed.", file=sys.stderr)
-            return 2
-        head = ((results[0].get("pr") or {}).get("sourceCommit") or "")[:10]
-        source = f"{args.css} @ {head or (results[0].get('pr') or {}).get('sourceRef')}"
-    print(f"compiled CSS: {source} ({len(css):,} bytes)")
-    print(f"arbitrary-value classes added: {len(classes)}\n")
-    missing = []
-    for cls in sorted(classes):
-        ok = tailwind_compiled(css, cls)
-        if not ok:
-            missing.append(cls)
-        print(f"  {'OK     ' if ok else 'MISSING'}  {cls}")
-        if not ok:
-            for where in classes[cls][:3]:
-                print(f"             {where}")
-    print()
-    if missing:
-        print(f"{len(missing)} class(es) are NOT in the compiled CSS — they will render as nothing.")
+
+def cmd_check_tailwind(args, cfg, db):
+    """
+    Exit 0 when every added class is compiled, 1 when one is not, 2 when the CSS
+    cannot be read. With several PRs, each PR's classes are checked against the CSS
+    at that PR's own head commit.
+    """
+    results = _fetch_results(args, cfg, db)
+    many = len(results) > 1
+    local_css = None
+    missing_total = 0
+    checked = False
+
+    for result in results:
+        if many:
+            print(f"== {_pr_label(result)}")
+        classes = extract_tailwind_classes(added_lines([result]), args.prefix)
+        if not classes:
+            print(f"No arbitrary-value {args.prefix}* classes in the added lines.")
+            if many:
+                print()
+            continue
+        checked = True
+
+        # Default: read the CSS at this PR's head commit, so the answer is about the
+        # same tree the added lines came from. --css-local is the escape hatch for a
+        # build artifact that is produced in CI and never committed.
+        if args.css_local:
+            if local_css is None:
+                try:
+                    local_css = open(args.css_local, encoding="utf-8", errors="replace").read()
+                except OSError as e:
+                    print(f"ERROR: cannot read --css-local {args.css_local}: {e}", file=sys.stderr)
+                    return 2
+            css = local_css
+            source = f"{args.css_local} (local file — NOT the PR's tree)"
+        else:
+            try:
+                css = fetch_at_pr_head(cfg, result, args.css)
+            except RuntimeError as e:
+                print(f"ERROR: cannot read {args.css} at the PR's head commit: {e}", file=sys.stderr)
+                return 2
+            if css is None:
+                print(f"ERROR: {args.css} does not exist at the PR's head commit.", file=sys.stderr)
+                print("       Check the repo path, or pass --css-local if the CSS is built in CI "
+                      "and not committed.", file=sys.stderr)
+                return 2
+            pr = result.get("pr") or {}
+            head = (pr.get("sourceCommit") or "")[:10]
+            source = f"{args.css} @ {head or pr.get('sourceRef')}"
+        print(f"compiled CSS: {source} ({len(css):,} bytes)")
+        print(f"arbitrary-value classes added: {len(classes)}\n")
+        for cls in sorted(classes):
+            ok = tailwind_compiled(css, cls)
+            if not ok:
+                missing_total += 1
+            print(f"  {'OK     ' if ok else 'MISSING'}  {cls}")
+            if not ok:
+                for where in classes[cls][:3]:
+                    print(f"             {where}")
+        print()
+
+    if missing_total:
+        print(f"{missing_total} class(es) are NOT in the compiled CSS — they will render as nothing.")
         if args.css_local:
             print("You used --css-local: confirm that file is the build produced AFTER these lines,")
             print("and from this PR's code. Otherwise this list means nothing.")
         return 1
-    print("Every added arbitrary-value class is compiled.")
+    if checked:
+        print("Every added arbitrary-value class is compiled.")
     return 0
 
 
@@ -1897,13 +1925,42 @@ def resx_has_key(resx_text: str, key: str) -> bool:
 
 
 def cmd_check_resx(args, cfg, db):
+    """
+    Exit 0 when every added key is in every locale, 1 when one is missing, 2 when a
+    resx cannot be read (absent at the PR's head, or unreadable under --root): the
+    answer is incomplete, which outranks a finding. With several PRs, each PR's keys
+    are checked against the resx at that PR's own head commit.
+    """
     results = _fetch_results(args, cfg, db)
-    keys = extract_resource_keys(added_lines(results), args.getter)
-    if not keys:
-        print(f"No new {args.getter}(...) keys in the added lines.")
-        return 0
     locales = [l.strip() for l in args.locales.split(",") if l.strip()]
-    pr = results[0].get("pr") or {}
+    many = len(results) > 1
+    failed = errored = False
+
+    for result in results:
+        if many:
+            print(f"== {_pr_label(result)}")
+        keys = extract_resource_keys(added_lines([result]), args.getter)
+        if not keys:
+            print(f"No new {args.getter}(...) keys in the added lines.")
+            if many:
+                print()
+            continue
+        status = _check_resx_one(args, cfg, result, keys, locales)
+        if status is None:
+            return 2
+        failed = failed or status["failed"]
+        errored = errored or status["errored"]
+        if many:
+            print()
+    return 2 if errored else 1 if failed else 0
+
+
+def _check_resx_one(args, cfg, result, keys, locales):
+    """
+    Check one PR's keys in every locale. {"failed", "errored"}, or None when the
+    resx could not be fetched at all (auth, network): stop with exit 2.
+    """
+    pr = result.get("pr") or {}
     pr_branch = pr.get("sourceRef")
     head = (pr.get("sourceCommit") or "")[:10]
 
@@ -1925,7 +1982,7 @@ def cmd_check_resx(args, cfg, db):
         print(f"reading:  {pr.get('repo')} @ {head or pr_branch}   [PR HEAD]")
     print()
 
-    failed = False
+    failed = errored = False
     for locale in locales:
         rel = args.resx.replace("{locale}", locale)
         if args.root:
@@ -1934,17 +1991,17 @@ def cmd_check_resx(args, cfg, db):
                 text = open(path, encoding="utf-8", errors="replace").read()
             except OSError as e:
                 print(f"  {locale:<8} ERROR reading {path}: {e}")
-                failed = True
+                errored = True
                 continue
         else:
             try:
-                text = fetch_at_pr_head(cfg, results[0], rel)
+                text = fetch_at_pr_head(cfg, result, rel)
             except RuntimeError as e:
                 print(f"ERROR: cannot read {rel} at the PR's head commit: {e}", file=sys.stderr)
-                return 2
+                return None
             if text is None:
                 print(f"  {locale:<8} ERROR: {rel} does not exist at the PR's head commit")
-                failed = True
+                errored = True
                 continue
         missing = [k for k in sorted(keys) if not resx_has_key(text, k)]
         if missing:
@@ -1954,7 +2011,7 @@ def cmd_check_resx(args, cfg, db):
                 print(f"           {k}  <- {keys[k][0]}")
         else:
             print(f"  {locale:<8} all {len(keys)} present")
-    return 1 if failed else 0
+    return {"failed": failed, "errored": errored}
 
 
 def fetch_at_pr_head(cfg, result, file_path):
