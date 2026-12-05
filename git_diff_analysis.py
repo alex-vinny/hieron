@@ -13,6 +13,10 @@ Usage:
 
 Config: reads ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
         or env vars: AZURE_PAT, AZURE_ORG, AZURE_BASE_URL
+
+Exit codes (grep-style): 0 = ran, nothing found; 1 = a check command found
+something; 2 = any error (usage, bad URL, missing PAT, HTTP/auth/network, git,
+unreadable file). A command that is not a check never exits 1.
 """
 
 import argparse
@@ -307,7 +311,7 @@ def api_get_file_content(cfg, org, project, repo, file_path, branch=None, commit
     version = commit_id or branch
     vtype = "commit" if commit_id else "branch"
     if not version:
-        raise ValueError("Either branch or commit_id is required to fetch file content.")
+        raise RuntimeError("either a branch or a commit is required to read a file")
     url = (
         f"{_repo_base(cfg, org, project, repo)}/items"
         f"?path={urllib.parse.quote(file_path, safe='')}"
@@ -468,14 +472,10 @@ def get_db():
     return db
 
 
-def cache_get_pr(db, cache_key, max_age_ms=30*60*1000):
-    """max_age_ms=None: the entry never expires (commit-keyed data)."""
-    row = db.execute("SELECT data, fetched_at FROM pr_meta WHERE cache_key = ?", (cache_key,)).fetchone()
-    if not row:
-        return None
-    if max_age_ms is not None and (time.time() * 1000 - row[1]) > max_age_ms:
-        return None
-    return json.loads(row[0])
+def cache_get_pr(db, cache_key):
+    """A cached JSON value, or None. Keys name commits, so an entry never expires."""
+    row = db.execute("SELECT data FROM pr_meta WHERE cache_key = ?", (cache_key,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def cache_set_pr(db, cache_key, data):
@@ -519,13 +519,25 @@ def cache_stats(db):
 
 
 def cache_clear(db, pr_url=None):
+    """
+    Drop every cached row, or only the rows of one PR/commit URL; returns the count.
+
+    Every key of a URL is the URL itself followed by `#`, so the match is that exact
+    prefix: `.../pullrequest/12` must not also clear `.../pullrequest/123`, and a `_`
+    or `%` in the URL is not a wildcard.
+    """
     if pr_url:
-        db.execute("DELETE FROM file_diff WHERE pr_url LIKE ?", (f"{pr_url}%",))
-        db.execute("DELETE FROM pr_meta WHERE cache_key LIKE ?", (f"{pr_url}%",))
+        prefix = f"{pr_url}#"
+        n = len(prefix)
+        removed = db.execute("DELETE FROM file_diff WHERE pr_url = ? OR substr(pr_url, 1, ?) = ?",
+                             (pr_url, n, prefix)).rowcount
+        removed += db.execute("DELETE FROM pr_meta WHERE cache_key = ? OR substr(cache_key, 1, ?) = ?",
+                              (pr_url, n, prefix)).rowcount
     else:
-        db.execute("DELETE FROM file_diff")
-        db.execute("DELETE FROM pr_meta")
+        removed = db.execute("DELETE FROM file_diff").rowcount
+        removed += db.execute("DELETE FROM pr_meta").rowcount
     db.commit()
+    return removed
 
 
 def cache_prune(db, days=30):
@@ -568,10 +580,6 @@ def skip_reason(file_path: str, include=(), exclude=()) -> Optional[str]:
         if pat.search(file_path):
             return "generated"
     return None
-
-
-def should_analyze(file_path: str) -> bool:
-    return skip_reason(file_path) is None
 
 
 # ── Diff computation ──────────────────────────────────────────────────────────
@@ -872,7 +880,7 @@ def diff_via_api(cfg, db, org, project, repo, base, target, ns, opts,
     ns = f"{ns}#U{context}"
 
     changes_key = f"{ns}:changes"
-    changes = None if (force or not cacheable) else cache_get_pr(db, changes_key, max_age_ms=None)
+    changes = None if (force or not cacheable) else cache_get_pr(db, changes_key)
     if changes is None:
         log("  Fetching changed file list...")
         _, raw = api_get_changes(cfg, org, project, repo, base, base_type, target, target_type)
@@ -1145,7 +1153,7 @@ def fetch_pr(cfg, db, org, project, repo, pr_id, pr_url, force=False, opts=None)
     compared_from = "merge base"
     target_merged = False
     since = opts.get("since_iteration")
-    if since:
+    if since is not None:
         previous = next((it for it in iterations if it.get("id") == since), None)
         if previous is None:
             raise RuntimeError(f"PR #{pr_id} has no iteration {since} (it has {len(iterations)})")
@@ -1191,7 +1199,7 @@ def fetch_pr(cfg, db, org, project, repo, pr_id, pr_url, force=False, opts=None)
             ns = f"{pr_url}#{CACHE_VERSION}@{base_commit}..{source_commit}"
             files = diff_via_api(cfg, db, org, project, repo, base_commit, source_commit, ns, opts)
     else:
-        if opts.get("repo") or since:
+        if opts.get("repo") or since is not None:
             raise RuntimeError(f"PR #{pr_id} reports no iteration commits; --repo and "
                                f"--since-iteration need them")
         warn(f"WARNING: PR #{pr_id} reports no iteration commits; diffing the live branch tips "
@@ -1209,7 +1217,7 @@ def fetch_commit(cfg, db, org, project, repo, commit_id, commit_url, force=False
     opts["force"] = force or opts.get("force", False)
 
     meta_key = f"{commit_url}#{CACHE_VERSION}:meta"
-    commit_meta = None if opts["force"] else cache_get_pr(db, meta_key, max_age_ms=None)
+    commit_meta = None if opts["force"] else cache_get_pr(db, meta_key)
     if not commit_meta:
         log(f"  Fetching commit {commit_id[:10]} metadata...")
         data = api_get_commit(cfg, org, project, repo, commit_id)
@@ -1585,7 +1593,19 @@ def _diff_opts(args):
     }
 
 
+def usage_error(msg):
+    """A bad command line or missing setup: exit 2, like argparse does for its own errors."""
+    warn(f"ERROR: {msg}")
+    sys.exit(2)
+
+
 def _validate_diff_args(args):
+    if args.chunk < 1:
+        usage_error("--chunk must be >= 1.")
+    if args.workers < 1:
+        usage_error("--workers must be >= 1.")
+    if getattr(args, "since_iteration", None) is not None and args.since_iteration < 1:
+        usage_error("--since-iteration must be >= 1 (iterations are numbered from 1).")
     if args.function_context and not args.repo:
         warn("ERROR: --function-context needs --repo <clone> (it uses git's funcname drivers).")
         sys.exit(2)
@@ -1599,8 +1619,7 @@ def _validate_diff_args(args):
 
 def _require_pat(cfg):
     if not cfg["pat"]:
-        warn('ERROR: Azure PAT not configured. Set the AZURE_PAT env var, or add "pat" to ~/.azure-connector.json')
-        sys.exit(1)
+        usage_error('Azure PAT not configured. Set the AZURE_PAT env var, or add "pat" to ~/.azure-connector.json')
 
 
 def main():
@@ -1643,7 +1662,7 @@ Config: ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
     cache_parser = subparsers.add_parser("cache", help="Manage the SQLite cache")
     cache_parser.add_argument("action", choices=["stats", "clear", "prune"], help="stats, clear or prune")
     cache_parser.add_argument("pr_url", nargs="?", help="PR or commit URL (optional, for clear)")
-    cache_parser.add_argument("--days", type=int, default=30, help="prune: keep rows newer than this (default 30)")
+    cache_parser.add_argument("--days", type=int, help="prune: keep rows newer than this (default 30)")
 
     tags_parser = subparsers.add_parser(
         "tags", help="Compare two tags of a repo: commits + changed files")
@@ -1690,6 +1709,16 @@ Config: ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
         # HttpError, git failures, bad iteration: a real error, never a partial diff.
         warn(f"ERROR: {e}")
         sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        # Anything else is a bug or an environment failure (a cache file that cannot
+        # be opened, a response that is not JSON). Exit 2, not Python's default 1,
+        # which means "a check found something"; keep the traceback for the report.
+        import traceback
+        traceback.print_exc()
+        warn(f"ERROR: unexpected {type(e).__name__}: {e}")
+        sys.exit(2)
 
 
 def _run(args):
@@ -1700,12 +1729,17 @@ def _run(args):
         db = get_db()
         if args.command == "check-tailwind":
             if bool(args.css) == bool(args.css_local):
-                warn("ERROR: pass exactly one of --css <repo-path> (read at the PR head) or --css-local <file>.")
-                sys.exit(2)
+                usage_error("pass exactly one of --css <repo-path> (read at the PR head) or --css-local <file>.")
             sys.exit(cmd_check_tailwind(args, cfg, db))
         sys.exit(cmd_check_resx(args, cfg, db))
 
     if args.command == "cache":
+        if args.pr_url and args.action != "clear":
+            usage_error(f"a URL applies only to 'cache clear', not 'cache {args.action}'.")
+        if args.days is not None and args.action != "prune":
+            usage_error(f"--days applies only to 'cache prune', not 'cache {args.action}'.")
+        if args.days is not None and args.days < 0:
+            usage_error("--days must be >= 0.")
         db = get_db()
         if args.action == "stats":
             stats = cache_stats(db)
@@ -1717,13 +1751,15 @@ def _run(args):
                 age_days = (time.time() * 1000 - stats["oldest_ms"]) / 86400000
                 print(f"  Oldest entry        : {age_days:.1f} days ago")
         elif args.action == "clear":
-            cache_clear(db, args.pr_url)
-            print(f"Cache cleared for {args.pr_url}" if args.pr_url else "Full cache cleared.")
+            removed = cache_clear(db, args.pr_url)
+            print(f"Cache cleared for {args.pr_url}: {removed} row(s)." if args.pr_url
+                  else f"Full cache cleared: {removed} row(s).")
         elif args.action == "prune":
+            days = 30 if args.days is None else args.days
             before = cache_stats(db)["bytes"]
-            removed = cache_prune(db, args.days)
+            removed = cache_prune(db, days)
             after = cache_stats(db)["bytes"]
-            print(f"Pruned {removed} rows older than {args.days} days; "
+            print(f"Pruned {removed} rows older than {days} days; "
                   f"{before / 1e6:.1f} MB -> {after / 1e6:.1f} MB.")
         return
 
@@ -1734,10 +1770,12 @@ def _run(args):
         if args.repo is None:
             info = parse_repo_url(args.project)
             if not info:
-                warn(f"ERROR: Cannot parse repo URL: {args.project}")
-                sys.exit(1)
+                usage_error(f"Cannot parse repo URL: {args.project}")
             org, project, repo = info["org"], info["project"], info["repo"]
         else:
+            if not cfg["org"]:
+                usage_error('tags <project> <repo> needs an organization: set AZURE_ORG, add "org" '
+                            "to ~/.azure-connector.json, or pass a repo URL instead.")
             org, project, repo = cfg["org"], args.project, args.repo
         out = compare_tags(cfg, org, project, repo, args.old_tag, args.new_tag)
         print(json.dumps(out, indent=2, ensure_ascii=False))
@@ -1759,13 +1797,11 @@ def _run(args):
         if args.command == "commit":
             parsed = parse_commit_url(raw_url)
             if not parsed:
-                warn(f"ERROR: Cannot parse commit URL: {raw_url}")
-                sys.exit(1)
+                usage_error(f"Cannot parse commit URL: {raw_url}")
         else:
             parsed = parse_pr_url(raw_url)
             if not parsed:
-                warn(f"ERROR: Cannot parse PR URL: {raw_url}")
-                sys.exit(1)
+                usage_error(f"Cannot parse PR URL: {raw_url}")
         if args.repo and not git_origin_matches(args.repo, parsed["repo"]):
             warn(f"WARNING: --repo {args.repo} has an origin that does not look like "
                  f"_git/{parsed['repo']}; the diff will fail if the commits are not there.")
@@ -2064,8 +2100,7 @@ def _fetch_results(args, cfg, db):
     for raw_url in args.urls:
         parsed = parse_pr_url(raw_url)
         if not parsed:
-            print(f"ERROR: Cannot parse PR URL: {raw_url}", file=sys.stderr)
-            sys.exit(1)
+            usage_error(f"Cannot parse PR URL: {raw_url}")
         result = fetch_pr(
             cfg, db,
             org=parsed["org"], project=parsed["project"],

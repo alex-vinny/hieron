@@ -802,5 +802,116 @@ class ChecksReadEachPrAtItsOwnHead(unittest.TestCase):
         self.assertEqual(code, 2, out)
 
 
+class ExitCodes(unittest.TestCase):
+    """grep-style: 0 = nothing found, 1 = a check found something, 2 = any error."""
+
+    def setUp(self):
+        import os, tempfile
+        from pathlib import Path
+        self.tmp = tempfile.mkdtemp()
+        self._saved = (g.CONFIG_FILE, g.DB_FILE, g._api_request, g.fetch_pr, g._PROGRESS)
+        g.CONFIG_FILE = Path(self.tmp) / "no-config.json"
+        g.DB_FILE = Path(self.tmp) / "cache.db"
+        self._env = {k: os.environ.pop(k) for k in ("AZURE_PAT", "AZURE_ORG", "AZURE_BASE_URL")
+                     if k in os.environ}
+
+    def tearDown(self):
+        import os, shutil
+        g.CONFIG_FILE, g.DB_FILE, g._api_request, g.fetch_pr, g._PROGRESS = self._saved
+        for k in ("AZURE_PAT", "AZURE_ORG"):
+            os.environ.pop(k, None)
+        os.environ.update(self._env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _main(self, *argv, pat=True):
+        import contextlib, io, os, sys
+        if pat:
+            os.environ["AZURE_PAT"] = "fake"
+        err = io.StringIO()
+        old_argv = sys.argv
+        sys.argv = ["git-diff-analysis", *argv]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                g.main()
+            code = 0
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
+        finally:
+            sys.argv = old_argv
+        return code, err.getvalue()
+
+    PR = "https://dev.azure.com/o/p/_git/r/pullrequest/12"
+
+    def test_missing_pat_is_an_error(self):
+        code, err = self._main("pr", self.PR, pat=False)
+        self.assertEqual(code, 2)
+        self.assertIn("PAT not configured", err)
+
+    def test_missing_pat_in_a_check_is_an_error_not_a_finding(self):
+        self.assertEqual(self._main("check-resx", self.PR, "--resx", "R.{locale}.resx", pat=False)[0], 2)
+
+    def test_bad_urls_are_errors(self):
+        self.assertEqual(self._main("pr", "https://example.com/nope")[0], 2)
+        self.assertEqual(self._main("commit", "https://example.com/nope")[0], 2)
+        self.assertEqual(self._main("tags", "https://example.com/nope", "v1", "v2")[0], 2)
+        self.assertEqual(self._main("check-resx", "https://example.com/nope", "--resx", "R.{locale}.resx")[0], 2)
+
+    def test_tags_with_a_bare_project_needs_an_org(self):
+        code, err = self._main("tags", "Proj", "repo", "v1", "v2")
+        self.assertEqual(code, 2)
+        self.assertIn("needs an organization", err)
+
+    def test_unknown_flag_and_bad_values_are_usage_errors(self):
+        self.assertEqual(self._main("pr", self.PR, "--no-such-flag")[0], 2)
+        self.assertEqual(self._main("pr", self.PR, "--chunk", "0")[0], 2)
+        self.assertEqual(self._main("pr", self.PR, "--workers", "0")[0], 2)
+        self.assertEqual(self._main("pr", self.PR, "--since-iteration", "0")[0], 2)
+        self.assertEqual(self._main("check-tailwind", self.PR)[0], 2)  # neither --css nor --css-local
+
+    def test_cache_flags_that_do_not_apply_are_refused(self):
+        self.assertEqual(self._main("cache", "stats", self.PR, pat=False)[0], 2)
+        self.assertEqual(self._main("cache", "clear", "--days", "3", pat=False)[0], 2)
+        self.assertEqual(self._main("cache", "prune", "--days", "-1", pat=False)[0], 2)
+        self.assertEqual(self._main("cache", "stats", pat=False)[0], 0)
+
+    def test_http_failure_is_an_error(self):
+        def fail(*a, **kw):
+            raise g.HttpError(401, "HTTP 401 Unauthorized: x")
+        g._api_request = fail
+        code, err = self._main("pr", self.PR)
+        self.assertEqual(code, 2)
+        self.assertIn("HTTP 401", err)
+
+    def test_unexpected_exception_exits_2_not_1(self):
+        def boom(*a, **kw):
+            raise ValueError("not JSON")
+        g.fetch_pr = boom
+        code, err = self._main("pr", self.PR)
+        self.assertEqual(code, 2)
+        self.assertIn("unexpected ValueError", err)
+
+
+class CacheClear(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self._get_db = g.get_db
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("CREATE TABLE pr_meta (cache_key TEXT PRIMARY KEY, data TEXT, fetched_at INTEGER)")
+        self.db.execute("CREATE TABLE file_diff (pr_url TEXT, file_path TEXT, patch TEXT, meta TEXT)")
+        base = "https://dev.azure.com/o/p/_git/my_repo/pullrequest/"
+        self.pr12, self.pr123 = base + "12", base + "123"
+        for url in (self.pr12, self.pr123):
+            self.db.execute("INSERT INTO pr_meta VALUES (?, '{}', 0)", (f"{url}#v3@a..b#U5:changes",))
+            self.db.execute("INSERT INTO file_diff VALUES (?, '/x', '', '{}')", (f"{url}#v3@a..b#U5",))
+
+    def test_clearing_one_pr_leaves_a_pr_whose_url_extends_it(self):
+        self.assertEqual(g.cache_clear(self.db, self.pr12), 2)
+        left = [r[0] for r in self.db.execute("SELECT cache_key FROM pr_meta")]
+        self.assertEqual(left, [f"{self.pr123}#v3@a..b#U5:changes"])
+
+    def test_underscore_is_not_a_wildcard(self):
+        self.assertEqual(g.cache_clear(self.db, self.pr12.replace("my_repo", "myXrepo")), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
