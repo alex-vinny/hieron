@@ -8,8 +8,10 @@ and outputs analysis-ready JSON chunks.
 Usage:
     python git_diff_analysis.py pr <url> [<url2> ...]  [--output json|summary|md|lines|stats] [--repo <clone>] [--since-iteration N]
     python git_diff_analysis.py commit <commit-url> [<commit-url2> ...]  [--output ...] [--repo <clone>]
-    python git_diff_analysis.py tags <project> <repo> <oldTag> <newTag>
+    python git_diff_analysis.py tags <project> <repo> <oldTag> <newTag>  |  tags <repo-url> <oldTag> <newTag>
     python git_diff_analysis.py cache stats | clear [<url>] | prune [--days N]
+    python git_diff_analysis.py check-tailwind <pr-url> [...] --css <repo-path> | --css-local <file>
+    python git_diff_analysis.py check-resx <pr-url> [...] --resx <path with {locale}> [--root <clone>]
 
 Config: reads ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
         or env vars: AZURE_PAT, AZURE_ORG, AZURE_BASE_URL
@@ -110,10 +112,17 @@ def load_config():
     # command with a bare project name needs a configured org.
     cfg = {"pat": "", "org": "", "baseUrl": "https://dev.azure.com"}
     try:
-        with open(CONFIG_FILE) as f:
-            cfg.update(json.load(f))
-    except Exception:
+        with open(CONFIG_FILE, encoding="utf-8-sig") as f:  # a BOM (PowerShell's Out-File) is fine
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("not a JSON object")
+        cfg.update(loaded)
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as e:
+        # Said out loud: a broken file used to be skipped in silence, and the run
+        # then failed with "PAT not configured" while the PAT was right there.
+        warn(f"WARNING: ignoring {CONFIG_FILE}: {e}")
     cfg["pat"] = os.environ.get("AZURE_PAT", cfg.get("pat", ""))
     cfg["org"] = os.environ.get("AZURE_ORG", cfg.get("org", ""))
     cfg["baseUrl"] = os.environ.get("AZURE_BASE_URL", cfg.get("baseUrl", "https://dev.azure.com"))
@@ -1646,7 +1655,10 @@ Examples:
   python git_diff_analysis.py cache prune --days 30
 
 Config: ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
-        or env vars AZURE_PAT, AZURE_ORG, AZURE_BASE_URL
+        or env vars AZURE_PAT, AZURE_ORG, AZURE_BASE_URL (env vars win)
+
+Exit codes: 0 = ran, nothing found; 1 = a check-* command found something;
+            2 = any error (usage, bad URL, missing PAT, HTTP/git/read failure)
         """
     )
     subparsers = parser.add_subparsers(dest="command")
@@ -1692,7 +1704,8 @@ Config: ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
     resx_parser.add_argument("--resx", required=True,
                              help="Repo path of the resx with {locale} as the placeholder, "
                                   "e.g. src/App/Resources/Strings.{locale}.resx")
-    resx_parser.add_argument("--locales", default="pt-BR,en-US,es-ES", help="Comma-separated locales")
+    resx_parser.add_argument("--locales", default="pt-BR,en-US,es-ES",
+                             help="Comma-separated locales (default: pt-BR,en-US,es-ES)")
     resx_parser.add_argument("--getter", default="Engine.Get",
                              help="Resource accessor to scan for (default: Engine.Get)")
     resx_parser.add_argument("--force", action="store_true", help="Bypass the diff cache")
