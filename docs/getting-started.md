@@ -8,7 +8,7 @@
   comes first on `PATH`, bare `python` fails with `SyntaxError: Non-ASCII character '\xe2'`: run it through the
   `git-diff-analysis.cmd` shim (it calls `py -3`, falling back to `python3`) or `py -3 git_diff_analysis.py`. The `python` in the examples
   below means a Python 3 interpreter.
-- An Azure DevOps **PAT**, read from `~/.azure-connector.json` or the `AZURE_PAT`
+- An Azure DevOps **PAT** with *Code (Read)*, read from `~/.azure-connector.json` or the `AZURE_PAT`
   environment variable.
 
 ## Setup
@@ -17,17 +17,25 @@ Provide a PAT one of two ways:
 
 - Set `AZURE_PAT` (and optionally `AZURE_ORG`, `AZURE_BASE_URL`) in your shell, or
 - Write `~/.azure-connector.json` with `{ "pat": "...", "org": "...",
-  "baseUrl": "https://dev.azure.com" }` (only `pat` is required).
+  "baseUrl": "https://dev.azure.com" }` (only `pat` is required; UTF-8, a BOM is fine).
 
-The org is normally read from the PR/commit URL; only `tags` with a bare project
-name falls back to the configured org.
+An environment variable wins over the same key in the file. A file that exists but is not a JSON
+object is reported on stderr (`WARNING: ignoring ...`) and skipped. With no PAT at all, every command
+except `cache` stops with exit 2.
+
+The org is read from the PR/commit/repo URL (`https://dev.azure.com/<org>/<project>/_git/<repo>/...`);
+only `tags <project> <repo>` with a bare project name uses the configured org, and without one it
+stops with exit 2. API calls go to `baseUrl` (default `https://dev.azure.com`) whatever host the URL
+names.
+
+`pip install .` in the clone also installs a `hieron` command that runs the same CLI.
 
 ## Shell notes
 
+On Windows, `git-diff-analysis.cmd` is a thin shim: with its folder on `PATH` you can drop `python`
+and run `git-diff-analysis <command>`. It passes the exit code through.
 
-On Windows, `git-diff-analysis.cmd` is a thin shim so you can drop `python` and
-just run `git-diff-analysis <command>`.
-
-> **PowerShell note:** `%20` and other `%xx` sequences in URLs are expanded by
-> PowerShell before reaching the tool. Double the percent signs (`%%20`) or put
-> the command in a `.bat` file. A mangled URL ends with `ERROR: Cannot parse PR URL`.
+> **Percent signs in URLs:** PowerShell and the `cmd` prompt pass `%20` through unchanged, directly
+> or through the shim; do not double it there. Inside a `.bat`/`.cmd` file, `%2` is the batch's second
+> argument, so write `%%20`. A mangled URL fails with `ERROR: Cannot parse PR URL` or an HTTP 404
+> (exit 2 either way).

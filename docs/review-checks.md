@@ -12,6 +12,9 @@ are checked against the file at **that PR's own head**, and the output is groupe
 A file that does not exist at the head commit is reported as such. Any other read failure
 (expired PAT, network) is an `ERROR` with exit code 2, never a "missing" finding.
 
+The added lines come from the PR's diff with the default skip rules, so lines added to a skipped
+file (`*.min.js`, `node_modules/`, …) are not scanned. `--force` bypasses the diff cache.
+
 ```bash
 # every arbitrary-value class the PR introduces, checked against the built CSS
 python git_diff_analysis.py check-tailwind <pr-url> --css web/static/css/tailwind.css
@@ -30,13 +33,14 @@ python git_diff_analysis.py check-resx <pr-url> \
   --resx "src/App/Resources/Strings.{locale}.resx" --locales pt-BR,en-US,es-ES
 ```
 
-`--getter` names the accessor to scan for (default `Engine.Get`, matching `Engine.Get("Key")`);
-`--locales` defaults to `pt-BR,en-US,es-ES`.
+`--getter` names the accessor to scan for (default `Engine.Get`, matching `Engine.Get("Key")`); only a
+string-literal key of letters, digits, `_` and `.` is collected, and a key counts as present when the
+resx has an element with `name="Key"`. `--locales` defaults to `pt-BR,en-US,es-ES`.
 
 `--root <clone>` switches `check-resx` to a local tree. It then prints the clone's branch next
 to the PR head and **warns loudly when they differ**. Prefer the default. Exit code is 0 when
-everything is found (or the PR adds nothing to check), 1 when something is missing and 2 when a
-file could not be read, so both commands work in a pipeline. A comparison file absent at the head
+everything is found (or the PR adds nothing to check), 1 when something is missing and 2 for any
+error (a file that could not be read, a bad URL, a missing PAT), so both commands work in a pipeline. A comparison file absent at the head
 commit exits 2 in both: `check-tailwind` stops there, `check-resx` reports it on that locale's line
 (as it does a file unreadable under `--root`), checks the other locales, and still exits 2, since
 an incomplete answer outranks a finding.

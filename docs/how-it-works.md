@@ -26,7 +26,7 @@ a warning that line numbers may not match Azure's anchors; that diff is not cach
 |---|---|---|
 | How | downloads both versions of each changed file (6 in parallel, `--workers`), diffs in Python | `git diff` between the two commits |
 | Speed | one request per file side | two `git diff` calls (file list, then patches); missing commits are fetched by SHA |
-| Algorithm | `difflib` with autojunk off (on above 40,000 lines) + git-style slider placement | git `histogram`, indent heuristic |
+| Algorithm | `difflib` with autojunk off (on when both versions together pass 40,000 lines) + git-style slider placement | git `histogram` |
 | Hunk headers | `@@ -a,b +c,d @@` | `@@ -a,b +c,d @@ public void Method()` (built-in funcname drivers for C#, Java, Python, Go, …; the repo's own `.gitattributes` wins) |
 | `--function-context` | no | yes (whole enclosing function) |
 | Binaries | NUL-sniffed: size + short sha256 (+ image dimensions) | the same, also for `.png`/`.dll`/… that the REST backend skips |
@@ -48,13 +48,16 @@ few lines (checked on real PRs: 2 of 3 identical, the third 7 lines of 545 place
 - **Binary files** (a NUL in the first 8000 bytes; UTF-16 with a BOM is read as text) carry
   `binary: {old, new}` with size, short sha256 and, for PNG/GIF/JPEG, dimensions.
 - **Submodules** show as `Subproject commit <sha>` lines, as in `git diff`.
-- **Skipped files** are listed with a reason (`binary-extension`, `generated`, `excluded`).
+- **Skipped files** are listed with a reason (`binary-extension`, `generated`, `excluded`). The
+  defaults skip images, fonts, archives, executables/libraries, PDFs and media by extension
+  (`binary-extension`), and `*.Designer.cs`, `*.min.js`, `*.min.css`, `node_modules/`, `*.resx`,
+  `package-lock.json`, `packages.lock.json` and `yarn.lock` (`generated`).
   `--include '*.resx'` brings back a file the defaults skip; `--exclude 'Migrations/*'` adds one.
 - **Any read failure is an error** (exit 2, message on stderr even when stdout is redirected).
   A file that could not be downloaded is never reported as added or deleted, and nothing is cached
   for it. A rejected PAT (Azure DevOps answers HTTP 203 with its sign-in page) is an error too,
-  never read as file content. HTTP 429/503 are retried up to 3 times, honouring `Retry-After`;
-  network errors are retried with backoff.
+  never read as file content. Each request times out after 30 s. HTTP 429/503 are retried up to 3
+  times, honouring `Retry-After` (1–60 s); network errors are retried with backoff (2, 4, 8 s).
 - Change lists are paged until Azure marks the last page (`allChangesIncluded`), so big PRs and
   tag comparisons list every changed file. The `tags` commit list is paged with `$top`/`$skip`
   until an empty page (a short page is not taken as the last), so it is complete past 1000 commits.
@@ -72,6 +75,8 @@ warning). An iteration the PR does not have, or the latest one, is an error (exi
 Results are cached in `~/.git-diff-analysis.db` (SQLite), keyed by the commit pair a diff
 compares (and the `--context` width), so they never go stale and need no expiry. The cache holds
 changed-file lists, patches, file metadata and commit metadata, not full file contents.
+Every key starts with the PR or commit URL as given, so `cache clear <url>` drops exactly that
+PR's or commit's rows (`.../pullrequest/12` leaves `.../pullrequest/123` alone).
 `cache prune` drops rows older than `--days` (default 30), clears any full file contents left by
 an older cache format, then compacts the file. The `--repo` backend is not cached: local git is
 already fast.

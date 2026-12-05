@@ -35,33 +35,45 @@ python git_diff_analysis.py cache clear <pr-url>
 | Command | What |
 |---|---|
 | `pr <url> [<url> ...]` | fetch and diff one or more PRs |
-| `commit <url> [<url> ...]` | fetch and diff one or more commits |
-| `tags <project> <repo> <oldTag> <newTag>` | compare two tags: commits + changed files |
-| `tags <repo-url> <oldTag> <newTag>` | same, project/repo taken from the URL |
-| `cache stats` | show cache size and age |
-| `cache clear [<url>]` | clear the whole cache, or one PR/commit |
-| `cache prune [--days 30]` | drop rows older than N days and compact the file |
-| `check-tailwind <pr-url> --css <repo-path> \| --css-local <file> [--prefix tw-] [--force]` | are the arbitrary-value Tailwind classes the PR adds actually compiled? |
-| `check-resx <pr-url> --resx "<repo path with {locale}>" [--root <clone>] [--locales a,b,c] [--getter Engine.Get] [--force]` | does every resource key the PR adds exist in all localized `.resx` files? |
+| `commit <url> [<url> ...]` | fetch and diff one or more commits, each against its first parent (a root commit is an error) |
+| `tags <project> <repo> <oldTag> <newTag>` | compare two tags: commits + changed files (needs a configured org) |
+| `tags <repo-url> <oldTag> <newTag>` | same, org/project/repo taken from the URL |
+| `cache stats` | show cache size, entry counts and the oldest entry's age |
+| `cache clear [<url>]` | clear the whole cache, or one PR/commit; prints how many rows went |
+| `cache prune [--days N]` | drop rows older than N days (default 30) and compact the file |
+| `check-tailwind <pr-url> [<pr-url> ...] --css <repo-path> \| --css-local <file> [--prefix tw-] [--force]` | are the arbitrary-value Tailwind classes the PR adds actually compiled? |
+| `check-resx <pr-url> [<pr-url> ...] --resx "<repo path with {locale}>" [--root <clone>] [--locales a,b,c] [--getter Engine.Get] [--force]` | does every resource key the PR adds exist in all localized `.resx` files? |
+
+URLs take the `https://dev.azure.com/<org>/<project>/_git/<repo>/...` form (`/pullrequest/<id>`,
+`/commit/<sha>`, or the bare repo URL for `tags`). `tags` always prints JSON (it takes no `--output`).
+`cache clear <url>` matches the URL exactly as it was given to `pr`/`commit` (a trailing slash or a
+query string makes it another key); a URL with `stats`/`prune`, `--days` with `stats`/`clear`, or a
+negative `--days` is refused.
 
 Shared flags for `pr` / `commit`:
 
 | Flag | What |
 |---|---|
 | `--output json\|summary\|md\|lines\|stats` | output format (default `json`) |
-| `--chunk N` | most lines of hunks per JSON patch chunk, file header not counted (default 300); a longer hunk gets a chunk of its own |
+| `--chunk N` | `json` only: most lines of hunks per patch chunk, file header not counted (default 300, at least 1); a longer hunk gets a chunk of its own |
 | `--force` | bypass the cache and re-fetch |
-| `--quiet`, `-q` | suppress progress on stderr (also auto-off when stdout is redirected); errors still show |
-| `--repo <clone>` | diff in a local clone with git instead of the REST API |
-| `--context N`, `-U N` | context lines per hunk (default 5) |
-| `--function-context` | with `--repo`: the whole enclosing function around each change |
-| `--include GLOB`, `--exclude GLOB` | repeatable; match the full path or the file name |
-| `--workers N` | parallel downloads through the API (default 6) |
-| `--since-iteration N` | `pr` only: diff iteration N against the latest (see [How the diff is built](how-it-works.md#second-review-round---since-iteration-n)) |
+| `--quiet`, `-q` | suppress progress on stderr (also auto-off when stdout is redirected); errors and warnings still show |
+| `--repo <clone>` | diff in a local clone with git instead of the REST API (the path must exist; warns when its `origin` does not look like the PR's repo) |
+| `--context N`, `-U N` | context lines per hunk (default 5, at least 0) |
+| `--function-context` | with `--repo` only: the whole enclosing function around each change |
+| `--include GLOB`, `--exclude GLOB` | repeatable; match the full path or the file name, case-insensitive; `--exclude` wins (defaults in [What the diff reports](how-it-works.md#what-the-diff-reports)) |
+| `--workers N` | parallel downloads through the API (default 6, at least 1; unused with `--repo`) |
+| `--since-iteration N` | `pr` only, N at least 1: diff iteration N against the latest (see [How the diff is built](how-it-works.md#second-review-round---since-iteration-n)) |
 
-Exit codes: 0 success; 1 for a URL that cannot be parsed, a missing PAT, or a `check-*` finding;
-2 for a usage error (unknown flag, `--function-context` without `--repo`, a negative `--context`, a
-`--repo` path that does not exist) or any API/git read failure. Errors go to stderr.
+Exit codes, grep-style:
+
+| Code | Meaning |
+|---|---|
+| 0 | the command ran; a check found nothing (or the PR adds nothing to check) |
+| 1 | a `check-tailwind` / `check-resx` finding; no other command exits 1 |
+| 2 | any error: unknown flag or bad value, URL that cannot be parsed, missing PAT or org, HTTP/auth/network failure, git failure, a file that cannot be read, an iteration the PR does not have, or an unexpected exception (its traceback goes to stderr) |
+
+Ctrl+C exits 130. Errors and warnings always go to stderr, so `--output json > out.json` stays clean.
 
 `--output lines` emits `file:line  content` for every added line, reconstructing
 new-file line numbers from the hunk headers — useful for pinpointing exact
@@ -69,8 +81,8 @@ line numbers before posting inline PR comments. Because diffs are pinned to the
 iteration's source commit, those numbers match Azure's right-side anchor. Past the file
 header, `+++`/`---` lines are content: an added `++i;` is an added line, not a header.
 
-`--output summary` prints, per PR or commit, the header (branch, status, compared commits and
-iteration), file and line totals, one line per file marked `[+]` added, `[-]` deleted, `[~]`
+`--output summary` prints, per PR or commit, the header (for a PR: title, author, branches, status,
+compared commits and iteration; for a commit: id, message, author, date), file and line totals, one line per file marked `[+]` added, `[-]` deleted, `[~]`
 edited, `[R]` renamed or `[B]` binary (with a `whitespace only` note when it applies), and the
 skipped files counted by reason. `--output md` gives one `###` section per file with a fenced
 `diff` block.
@@ -78,7 +90,8 @@ skipped files counted by reason. `--output md` gives one `###` section per file 
 `--output stats` breaks the **added** lines down into code / comment / blank per file,
 with a comment:code ratio and a total. Added-only is deliberate: a review judges what
 is being introduced, and counting whole files measures the codebase's history instead.
-Comment syntax is chosen by file extension (`//`, `#`, `--`, `<!-- -->`, `/* */`), and a
+Comment syntax is chosen by file extension (`//`, `#`, `--`, `%`, `'`, `<!-- -->`, `/* */`,
+Python `"""`), and a
 multi-line block is tracked so every line of it counts as comment, not only the first. Treat the ratio
 as evidence, not a verdict.
 
@@ -122,7 +135,9 @@ starting at its own `@@` line, so it can be fed to a model independently and lin
 from any chunk match the full patch. Hunks are packed while the chunk stays within `--chunk` lines;
 a single hunk longer than that gets a chunk of its own and is never cut. A file
 entry also carries `oldPath` (rename), `binary` (`{old, new}`, each side `{size, sha256,
-dimensions}` or `null`) and `whitespaceOnly: true` when they apply; `skipped` (present only when files were skipped) lists each left-out file with its
+dimensions}` or `null`) and `whitespaceOnly: true` when they apply; a binary entry has
+`stats` of 0/0 and no chunks. A file whose diff has no text change (a mode-only change, for example)
+is left out of `files`. `skipped` (present only when files were skipped) lists each left-out file with its
 reason. `commit` output uses a `commit` header (id / shortId / author / date / shortMessage /
 fullMessage / parents) instead of `pr`.
 

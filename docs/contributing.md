@@ -11,4 +11,5 @@ python -m unittest test_git_diff_analysis -v
 
 Covers patch building (final-newline marker, slider placement, autojunk), line-number
 reconstruction, rename/paging normalization of the Azure response, binary detection, git output
-parsing, both backends end to end (network replaced by fakes) and the review checks.
+parsing, both backends end to end (network replaced by fakes), the review checks, the exit codes
+and the cache.
