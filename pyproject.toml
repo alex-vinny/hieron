@@ -5,17 +5,18 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hieron"
 version = "1.2.0"
-description = "Azure DevOps PR & commit diff fetcher — unified patches, tag comparison, SQLite cache; analysis-ready JSON for AI review."
+description = "Azure DevOps PR diffs for AI code review: compact chunked unified patches, line numbers that match inline-comment anchors, second-round diffs. Zero dependencies."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "alex-vinny" }]
-keywords = ["azure-devops", "pull-request", "diff", "code-review", "cli"]
+keywords = ["azure-devops", "code-review", "ai-agents", "llm-tools", "claude-code", "pull-requests", "diff", "cli", "python", "zero-dependency"]
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/alex-vinny/hieron"
 Issues = "https://github.com/alex-vinny/hieron/issues"
+Documentation = "https://github.com/alex-vinny/hieron/tree/main/docs"
 
 [project.scripts]
 hieron = "git_diff_analysis:main"
