@@ -49,7 +49,7 @@ Shared flags for `pr` / `commit`:
 | Flag | What |
 |---|---|
 | `--output json\|summary\|md\|lines\|stats` | output format (default `json`) |
-| `--chunk N` | lines per JSON patch chunk before it closes at the next hunk boundary (default 300) |
+| `--chunk N` | most lines of hunks per JSON patch chunk, file header not counted (default 300); a longer hunk gets a chunk of its own |
 | `--force` | bypass the cache and re-fetch |
 | `--quiet`, `-q` | suppress progress on stderr (also auto-off when stdout is redirected); errors still show |
 | `--repo <clone>` | diff in a local clone with git instead of the REST API |
@@ -117,9 +117,10 @@ as evidence, not a verdict.
 ]
 ```
 
-Each `chunks` entry is a unified-diff segment that repeats the file header and keeps its hunk
-headers intact, so it can be fed to a model independently. A chunk is closed at the first hunk
-boundary once it reaches `--chunk` lines, so a single hunk longer than that stays whole. A file
+Each `chunks` entry is a valid patch on its own: the file header followed by whole hunks, each
+starting at its own `@@` line, so it can be fed to a model independently and line numbers rebuilt
+from any chunk match the full patch. Hunks are packed while the chunk stays within `--chunk` lines;
+a single hunk longer than that gets a chunk of its own and is never cut. A file
 entry also carries `oldPath` (rename), `binary` (`{old, new}`, each side `{size, sha256,
 dimensions}` or `null`) and `whitespaceOnly: true` when they apply; `skipped` (present only when files were skipped) lists each left-out file with its
 reason. `commit` output uses a `commit` header (id / shortId / author / date / shortMessage /

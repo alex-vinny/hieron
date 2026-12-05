@@ -6,7 +6,8 @@ Both read the PR's **added lines** — the same reconstruction `--output lines` 
 read the file they compare against **at the PR's head commit**, not from your working tree.
 A local clone answers a question about whichever branch happens to be checked out, so a key
 the PR does add can come back "missing". Pinning to the commit (not the branch name) also
-means a push mid-review cannot change the answer.
+means a push mid-review cannot change the answer. Given several PR URLs, each PR's added lines
+are checked against the file at **that PR's own head**, and the output is grouped per PR.
 
 A file that does not exist at the head commit is reported as such. Any other read failure
 (expired PAT, network) is an `ERROR` with exit code 2, never a "missing" finding.
@@ -35,6 +36,7 @@ python git_diff_analysis.py check-resx <pr-url> \
 `--root <clone>` switches `check-resx` to a local tree. It then prints the clone's branch next
 to the PR head and **warns loudly when they differ**. Prefer the default. Exit code is 0 when
 everything is found (or the PR adds nothing to check), 1 when something is missing and 2 when a
-file could not be read, so both commands work in a pipeline. In `check-resx` a locale file that is
-absent at the head commit (or unreadable under `--root`) is reported on that locale's line and
-counts as missing (exit 1); `check-tailwind` with a `--css` path absent at the head commit exits 2.
+file could not be read, so both commands work in a pipeline. A comparison file absent at the head
+commit exits 2 in both: `check-tailwind` stops there, `check-resx` reports it on that locale's line
+(as it does a file unreadable under `--root`), checks the other locales, and still exits 2, since
+an incomplete answer outranks a finding.

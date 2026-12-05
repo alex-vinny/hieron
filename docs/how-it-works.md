@@ -56,8 +56,8 @@ few lines (checked on real PRs: 2 of 3 identical, the third 7 lines of 545 place
   never read as file content. HTTP 429/503 are retried up to 3 times, honouring `Retry-After`;
   network errors are retried with backoff.
 - Change lists are paged until Azure marks the last page (`allChangesIncluded`), so big PRs and
-  tag comparisons list every changed file. The `tags` commit list is one request, capped at 1000
-  commits.
+  tag comparisons list every changed file. The `tags` commit list is paged with `$top`/`$skip`
+  until an empty page (a short page is not taken as the last), so it is complete past 1000 commits.
 
 ## Second review round: `--since-iteration N`
 
