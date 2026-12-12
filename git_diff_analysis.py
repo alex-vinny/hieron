@@ -16,6 +16,8 @@ Usage:
 Config: reads ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
         or env vars: AZURE_PAT, AZURE_ORG, AZURE_BASE_URL
 
+URLs: https://dev.azure.com/<org>/... or https://<org>.visualstudio.com/[DefaultCollection/]...
+
 Exit codes (grep-style): 0 = ran, nothing found; 1 = a check command found
 something; 2 = any error (usage, bad URL, missing PAT, HTTP/auth/network, git,
 unreadable file). A command that is not a check never exits 1.
@@ -129,25 +131,54 @@ def load_config():
     return cfg
 
 
+def _split_azure_url(raw_url: str):
+    """
+    (org, path segments after the org) of an Azure DevOps URL.
+
+    Two host forms name the org differently:
+      https://dev.azure.com/<org>/<project>/_git/<repo>/...            org = first segment
+      https://<org>.visualstudio.com/[DefaultCollection/]<project>/... org = host label
+    Both serve the same REST API, so API calls still go to `baseUrl`/<org>.
+    Raises ValueError when neither form fits.
+    """
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    host = (parsed.hostname or "").lower()
+    parts = [p for p in parsed.path.split("/") if p]
+    if host.endswith(".visualstudio.com"):
+        org = host[: -len(".visualstudio.com")]
+        if not org or "." in org:
+            raise ValueError("no org in the host")
+        if parts and parts[0].lower() == "defaultcollection":
+            parts = parts[1:]
+        return org, parts
+    if not parts:
+        raise ValueError("no org in the path")
+    return parts[0], parts[1:]
+
+
+def _git_coords(rest):
+    """(project, repo, index of the repo segment) from the segments after the org."""
+    git_idx = rest.index("_git")  # ValueError when absent
+    if git_idx < 1 or git_idx + 1 >= len(rest):
+        raise ValueError("no project or repo around _git")
+    return (urllib.parse.unquote(rest[git_idx - 1]),
+            urllib.parse.unquote(rest[git_idx + 1]), git_idx + 1)
+
+
 def parse_pr_url(raw_url: str) -> Optional[dict]:
     try:
-        parsed = urllib.parse.urlparse(raw_url)
-        parts = [p for p in parsed.path.split("/") if p]
-        # [org, project, _git, repo, pullrequest, prId]
-        try:
-            git_idx = parts.index("_git")
-        except ValueError:
-            return None
-        try:
-            pr_idx = parts.index("pullrequest")
-        except ValueError:
+        org, rest = _split_azure_url(raw_url)
+        # [project, _git, repo, pullrequest, prId]
+        project, repo, repo_idx = _git_coords(rest)
+        pr_idx = rest.index("pullrequest")
+        if pr_idx <= repo_idx:
             return None
         return {
             "type": "pr",
-            "org": parts[0],
-            "project": urllib.parse.unquote(parts[git_idx - 1]),
-            "repo": urllib.parse.unquote(parts[git_idx + 1]),
-            "pr_id": int(parts[pr_idx + 1]),
+            "org": urllib.parse.unquote(org),
+            "project": project,
+            "repo": repo,
+            "pr_id": int(rest[pr_idx + 1]),
         }
     except Exception:
         return None
@@ -155,24 +186,39 @@ def parse_pr_url(raw_url: str) -> Optional[dict]:
 
 def parse_commit_url(raw_url: str) -> Optional[dict]:
     try:
-        parsed = urllib.parse.urlparse(raw_url)
-        parts = [p for p in parsed.path.split("/") if p]
-        # /{org}/{project}/_git/{repo}/commit/{sha}
-        if "_git" not in parts or "commit" not in parts:
-            return None
-        git_idx = parts.index("_git")
-        commit_idx = parts.index("commit")
-        if commit_idx <= git_idx + 1:
+        org, rest = _split_azure_url(raw_url)
+        # [project, _git, repo, commit, sha]
+        project, repo, repo_idx = _git_coords(rest)
+        commit_idx = rest.index("commit")
+        if commit_idx <= repo_idx:
             return None
         return {
             "type": "commit",
-            "org": parts[0],
-            "project": urllib.parse.unquote(parts[git_idx - 1]),
-            "repo": urllib.parse.unquote(parts[git_idx + 1]),
-            "commit_id": parts[commit_idx + 1],
+            "org": urllib.parse.unquote(org),
+            "project": project,
+            "repo": repo,
+            "commit_id": rest[commit_idx + 1],
         }
     except Exception:
         return None
+
+
+def cache_url(parsed: dict) -> str:
+    """
+    The one spelling of a PR or commit used as its cache key.
+
+    Built from the parsed parts, not from the text typed, so host case, the
+    visualstudio.com form, DefaultCollection, `%20` vs a space, a query string, a
+    fragment and a trailing slash all land on the same key. Org, project and repo
+    names are case-insensitive in Azure DevOps and a commit id is hex, so all of it
+    is lowercased.
+    """
+    def q(s):
+        return urllib.parse.quote(s.lower(), safe="")
+    base = f"https://dev.azure.com/{q(parsed['org'])}/{q(parsed['project'])}/_git/{q(parsed['repo'])}"
+    if parsed.get("type") == "commit":
+        return f"{base}/commit/{parsed['commit_id'].lower()}"
+    return f"{base}/pullrequest/{parsed['pr_id']}"
 
 
 # ── Azure DevOps API ──────────────────────────────────────────────────────────
@@ -384,16 +430,12 @@ def submodule_blob(sha: Optional[str]) -> Optional[bytes]:
 # ── Tag comparison ──────────────────────────────────────────────────────────--
 
 # Repo URL form: https://dev.azure.com/<org>/<project>/_git/<repo>
+# (or https://<org>.visualstudio.com/[DefaultCollection/]<project>/_git/<repo>)
 def parse_repo_url(raw_url: str) -> Optional[dict]:
     try:
-        parsed = urllib.parse.urlparse(raw_url)
-        parts = [p for p in parsed.path.split("/") if p]
-        git_idx = parts.index("_git")
-        return {
-            "org": parts[0],
-            "project": urllib.parse.unquote(parts[git_idx - 1]),
-            "repo": urllib.parse.unquote(parts[git_idx + 1]),
-        }
+        org, rest = _split_azure_url(raw_url)
+        project, repo, _ = _git_coords(rest)
+        return {"org": urllib.parse.unquote(org), "project": project, "repo": repo}
     except Exception:
         return None
 
@@ -1657,6 +1699,8 @@ Examples:
 Config: ~/.azure-connector.json (a JSON file with "pat"/"org"/"baseUrl")
         or env vars AZURE_PAT, AZURE_ORG, AZURE_BASE_URL (env vars win)
 
+URLs: https://dev.azure.com/<org>/... or https://<org>.visualstudio.com/[DefaultCollection/]...
+
 Exit codes: 0 = ran, nothing found; 1 = a check-* command found something;
             2 = any error (usage, bad URL, missing PAT, HTTP/git/read failure)
         """
@@ -1679,7 +1723,8 @@ Exit codes: 0 = ran, nothing found; 1 = a check-* command found something;
     tags_parser = subparsers.add_parser(
         "tags", help="Compare two tags of a repo: commits + changed files")
     tags_parser.add_argument("project", help="Project name, or a repo URL "
-                             "(https://dev.azure.com/<org>/<project>/_git/<repo>)")
+                             "(https://dev.azure.com/<org>/<project>/_git/<repo>, or the "
+                             "<org>.visualstudio.com form)")
     tags_parser.add_argument("repo", nargs="?", help="Repo name (omit if first arg is a URL)")
     tags_parser.add_argument("old_tag", help="Old/base tag")
     tags_parser.add_argument("new_tag", help="New/target tag")
@@ -1764,7 +1809,14 @@ def _run(args):
                 age_days = (time.time() * 1000 - stats["oldest_ms"]) / 86400000
                 print(f"  Oldest entry        : {age_days:.1f} days ago")
         elif args.action == "clear":
-            removed = cache_clear(db, args.pr_url)
+            if args.pr_url:
+                parsed = parse_pr_url(args.pr_url) or parse_commit_url(args.pr_url)
+                # The canonical key, and the URL as typed: rows written before keys
+                # were canonical (1.x) are keyed by the raw text.
+                keys = {args.pr_url, cache_url(parsed)} if parsed else {args.pr_url}
+                removed = sum(cache_clear(db, k) for k in keys)
+            else:
+                removed = cache_clear(db)
             print(f"Cache cleared for {args.pr_url}: {removed} row(s)." if args.pr_url
                   else f"Full cache cleared: {removed} row(s).")
         elif args.action == "prune":
@@ -1822,12 +1874,12 @@ def _run(args):
             log(f"\nProcessing commit {parsed['commit_id'][:10]} ({parsed['repo']})...")
             result = fetch_commit(cfg, db, org=parsed["org"], project=parsed["project"],
                                   repo=parsed["repo"], commit_id=parsed["commit_id"],
-                                  commit_url=raw_url, opts=opts)
+                                  commit_url=cache_url(parsed), opts=opts)
         else:
             log(f"\nProcessing PR #{parsed['pr_id']} ({parsed['repo']})...")
             result = fetch_pr(cfg, db, org=parsed["org"], project=parsed["project"],
                               repo=parsed["repo"], pr_id=parsed["pr_id"],
-                              pr_url=raw_url, opts=opts)
+                              pr_url=cache_url(parsed), opts=opts)
         results.append(result)
 
     emit_output(results, args)
@@ -2118,7 +2170,7 @@ def _fetch_results(args, cfg, db):
             cfg, db,
             org=parsed["org"], project=parsed["project"],
             repo=parsed["repo"], pr_id=parsed["pr_id"],
-            pr_url=raw_url, force=getattr(args, "force", False),
+            pr_url=cache_url(parsed), force=getattr(args, "force", False),
         )
         # The repo coordinates are attached here rather than inside pr_meta, which
         # is cached: an older cache entry may not carry them.

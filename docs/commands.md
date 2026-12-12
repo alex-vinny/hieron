@@ -45,10 +45,11 @@ python git_diff_analysis.py cache clear <pr-url>
 | `check-resx <pr-url> [<pr-url> ...] --resx "<repo path with {locale}>" [--root <clone>] [--locales a,b,c] [--getter Engine.Get] [--force]` | does every resource key the PR adds exist in all localized `.resx` files? |
 
 URLs take the `https://dev.azure.com/<org>/<project>/_git/<repo>/...` form (`/pullrequest/<id>`,
-`/commit/<sha>`, or the bare repo URL for `tags`). `tags` always prints JSON (it takes no `--output`).
-`cache clear <url>` matches the URL exactly as it was given to `pr`/`commit` (a trailing slash or a
-query string makes it another key); a URL with `stats`/`prune`, `--days` with `stats`/`clear`, or a
-negative `--days` is refused.
+`/commit/<sha>`, or the bare repo URL for `tags`), or the older
+`https://<org>.visualstudio.com/[DefaultCollection/]<project>/_git/<repo>/...` form, where the org is
+the host's first label. `tags` always prints JSON (it takes no `--output`).
+`cache clear <url>` takes any spelling of the PR or commit (see [Cache](how-it-works.md#cache)); a URL
+with `stats`/`prune`, `--days` with `stats`/`clear`, or a negative `--days` is refused.
 
 Shared flags for `pr` / `commit`:
 

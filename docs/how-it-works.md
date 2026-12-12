@@ -75,8 +75,13 @@ warning). An iteration the PR does not have, or the latest one, is an error (exi
 Results are cached in `~/.git-diff-analysis.db` (SQLite), keyed by the commit pair a diff
 compares (and the `--context` width), so they never go stale and need no expiry. The cache holds
 changed-file lists, patches, file metadata and commit metadata, not full file contents.
-Every key starts with the PR or commit URL as given, so `cache clear <url>` drops exactly that
-PR's or commit's rows (`.../pullrequest/12` leaves `.../pullrequest/123` alone).
+Every key starts with one canonical spelling of the PR or commit, built from the parsed URL:
+`https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<id>` (or `/commit/<sha>`), lowercased,
+with the visualstudio.com host, `DefaultCollection`, a query string, a fragment and a trailing slash
+dropped and `%20` and a space read alike. The same PR typed two ways is one cache entry, and
+`cache clear <url>` drops exactly that PR's or commit's rows (`.../pullrequest/12` leaves
+`.../pullrequest/123` alone), plus any rows keyed by the URL exactly as typed, which is how 1.x wrote
+them. Other 1.x rows are never read again and leave with `cache prune`.
 `cache prune` drops rows older than `--days` (default 30), clears any full file contents left by
 an older cache format, then compacts the file. The `--repo` backend is not cached: local git is
 already fast.

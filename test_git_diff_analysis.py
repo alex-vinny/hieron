@@ -2,6 +2,7 @@
 
 Run:  python -m unittest test_git_diff_analysis -v
 """
+import sys
 import unittest
 
 import git_diff_analysis as g
@@ -920,6 +921,114 @@ class CacheClear(unittest.TestCase):
 
     def test_underscore_is_not_a_wildcard(self):
         self.assertEqual(g.cache_clear(self.db, self.pr12.replace("my_repo", "myXrepo")), 0)
+
+
+
+class AzureUrlForms(unittest.TestCase):
+    """dev.azure.com and the older <org>.visualstudio.com host name the same PR."""
+
+    def test_pr_url_on_visualstudio_host(self):
+        for url in ("https://acme.visualstudio.com/Proj/_git/repo/pullrequest/7",
+                    "https://acme.visualstudio.com/DefaultCollection/Proj/_git/repo/pullrequest/7",
+                    "https://ACME.VisualStudio.com/defaultcollection/Proj/_git/repo/pullrequest/7/"):
+            self.assertEqual(g.parse_pr_url(url),
+                             {"type": "pr", "org": "acme", "project": "Proj", "repo": "repo", "pr_id": 7}, url)
+
+    def test_commit_url_on_visualstudio_host(self):
+        p = g.parse_commit_url("https://acme.visualstudio.com/DefaultCollection/My%20Proj/_git/repo/commit/ABC123")
+        self.assertEqual((p["org"], p["project"], p["repo"], p["commit_id"]), ("acme", "My Proj", "repo", "ABC123"))
+
+    def test_repo_url_on_visualstudio_host(self):
+        self.assertEqual(g.parse_repo_url("https://acme.visualstudio.com/Proj/_git/repo"),
+                         {"org": "acme", "project": "Proj", "repo": "repo"})
+
+    def test_dev_azure_forms_unchanged(self):
+        self.assertEqual(g.parse_pr_url("https://dev.azure.com/acme/Proj/_git/repo/pullrequest/7")["org"], "acme")
+        self.assertEqual(g.parse_repo_url("https://dev.azure.com/acme/Proj/_git/repo")["org"], "acme")
+
+    def test_malformed_urls_refused(self):
+        for url in ("https://visualstudio.com/Proj/_git/repo/pullrequest/7",      # no org label
+                    "https://a.b.visualstudio.com/Proj/_git/repo/pullrequest/7",  # dotted label
+                    "https://acme.visualstudio.com/_git/repo/pullrequest/7",      # no project
+                    "https://dev.azure.com/acme/Proj/_git/repo",                   # no pullrequest
+                    "https://dev.azure.com/acme/Proj/pullrequest/7/_git/repo"):    # pullrequest before repo
+            self.assertIsNone(g.parse_pr_url(url), url)
+
+    def test_api_goes_to_base_url_with_the_host_org(self):
+        p = g.parse_pr_url("https://acme.visualstudio.com/DefaultCollection/Proj/_git/repo/pullrequest/7")
+        base = g._repo_base({"baseUrl": "https://dev.azure.com"}, p["org"], p["project"], p["repo"])
+        self.assertEqual(base, "https://dev.azure.com/acme/Proj/_apis/git/repositories/repo")
+
+
+class CacheUrl(unittest.TestCase):
+    """One PR typed several ways is one cache key."""
+
+    SAME_PR = (
+        "https://dev.azure.com/acme/My%20Proj/_git/repo/pullrequest/7",
+        "https://dev.azure.com/acme/My Proj/_git/repo/pullrequest/7",
+        "https://DEV.AZURE.COM/Acme/my%20proj/_git/Repo/pullrequest/7/",
+        "https://dev.azure.com/acme/My%20Proj/_git/repo/pullrequest/7?_a=files&path=/x.cs",
+        "https://dev.azure.com/acme/My%20Proj/_git/repo/pullrequest/7#discussion",
+        "https://acme.visualstudio.com/DefaultCollection/My%20Proj/_git/repo/pullrequest/7",
+    )
+
+    def test_pr_spellings_share_one_key(self):
+        keys = {g.cache_url(g.parse_pr_url(u)) for u in self.SAME_PR}
+        self.assertEqual(keys, {"https://dev.azure.com/acme/my%20proj/_git/repo/pullrequest/7"})
+
+    def test_other_prs_and_commits_differ(self):
+        self.assertNotEqual(g.cache_url(g.parse_pr_url("https://dev.azure.com/a/p/_git/r/pullrequest/12")),
+                            g.cache_url(g.parse_pr_url("https://dev.azure.com/a/p/_git/r/pullrequest/123")))
+        c1 = g.cache_url(g.parse_commit_url("https://dev.azure.com/a/p/_git/r/commit/ABCDEF?x=1"))
+        c2 = g.cache_url(g.parse_commit_url("https://a.visualstudio.com/p/_git/r/commit/abcdef"))
+        self.assertEqual(c1, c2)
+        self.assertTrue(c1.endswith("/commit/abcdef"))
+
+    def test_main_passes_the_canonical_key(self):
+        import os, tempfile
+        from pathlib import Path
+        seen = []
+        saved = (g.CONFIG_FILE, g.DB_FILE, g.fetch_pr, g.emit_output)
+        tmp = tempfile.mkdtemp()
+        g.CONFIG_FILE, g.DB_FILE = Path(tmp) / "none.json", Path(tmp) / "c.db"
+        g.fetch_pr = lambda cfg, db, **kw: seen.append(kw["pr_url"]) or {"pr": {}, "files": []}
+        g.emit_output = lambda results, args: None
+        os.environ["AZURE_PAT"] = "fake"
+        old_argv = sys.argv
+        try:
+            sys.argv = ["x", "pr", self.SAME_PR[2], self.SAME_PR[5], "--quiet"]
+            g.main()
+        finally:
+            sys.argv = old_argv
+            os.environ.pop("AZURE_PAT", None)
+            g.CONFIG_FILE, g.DB_FILE, g.fetch_pr, g.emit_output = saved
+        self.assertEqual(len(set(seen)), 1)
+        self.assertEqual(seen[0], "https://dev.azure.com/acme/my%20proj/_git/repo/pullrequest/7")
+
+    def test_cache_clear_drops_canonical_and_typed_keys(self):
+        import contextlib, io, sqlite3, tempfile
+        from pathlib import Path
+        tmp = tempfile.mkdtemp()
+        saved = g.DB_FILE
+        g.DB_FILE = Path(tmp) / "c.db"
+        try:
+            db = g.get_db()
+            typed = "https://acme.visualstudio.com/Proj/_git/repo/pullrequest/7/"
+            canon = g.cache_url(g.parse_pr_url(typed))
+            for key in (typed, canon, canon.replace("/7", "/70")):
+                g.cache_set_pr(db, f"{key}#v3:meta", {})
+            db.close()
+            old_argv = sys.argv
+            sys.argv = ["x", "cache", "clear", typed]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.main()
+            finally:
+                sys.argv = old_argv
+            left = [r[0] for r in sqlite3.connect(g.DB_FILE).execute("SELECT cache_key FROM pr_meta")]
+            self.assertEqual(left, [f"{canon.replace('/7', '/70')}#v3:meta"])
+        finally:
+            g.DB_FILE = saved
 
 
 if __name__ == "__main__":

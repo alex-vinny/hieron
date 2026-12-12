@@ -23,7 +23,8 @@ An environment variable wins over the same key in the file. A file that exists b
 object is reported on stderr (`WARNING: ignoring ...`) and skipped. With no PAT at all, every command
 except `cache` stops with exit 2.
 
-The org is read from the PR/commit/repo URL (`https://dev.azure.com/<org>/<project>/_git/<repo>/...`);
+The org is read from the PR/commit/repo URL (`https://dev.azure.com/<org>/<project>/_git/<repo>/...`,
+or the host of `https://<org>.visualstudio.com/...`);
 only `tags <project> <repo>` with a bare project name uses the configured org, and without one it
 stops with exit 2. API calls go to `baseUrl` (default `https://dev.azure.com`) whatever host the URL
 names.
